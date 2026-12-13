@@ -1,7 +1,7 @@
 'use strict';
 
-const VERSION = '1.0.1';
-const tables = ['meal', 'exercise', 'body', 'pressure', 'condition', 'recipe', 'favorite'];
+const VERSION = '1.1.0';
+const tables = ['meal', 'exercise', 'body', 'pressure', 'condition', 'recipe', 'favorite', 'exerciseLink'];
 const clock = part => new Intl.DateTimeFormat('sv-SE', { timeZone:'Asia/Tokyo', ...(part === 'time' ? {hour:'2-digit', minute:'2-digit', hourCycle:'h23'} : {year:'numeric',month:'2-digit',day:'2-digit'}) }).format(new Date());
 const today = () => clock('date');
 const dayMs = date => Date.parse(date + 'T00:00:00Z');
@@ -9,9 +9,9 @@ const shift = (date, days) => new Date(dayMs(date) + days * 86400000).toISOStrin
 const daysBetween = (a,b) => Math.round((dayMs(b)-dayMs(a))/86400000);
 const validDate = date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(dayMs(date)) && shift(date,0) === date;
 const uid = () => globalThis.crypto?.randomUUID?.() ?? (Date.now().toString(36) + Math.random().toString(36).slice(2));
-const empty = () => ({schema:1,started:today(),settings:{deadline:'2027-05-31',display:'表示',hints:true},offset:{},mode:{},plan:null,records:Object.fromEntries(tables.map(key=>[key,[]]))});
+const empty = () => ({schema:2,started:today(),settings:{deadline:'2027-05-31',display:'表示',hints:true},offset:{},mode:{},plans:[],records:Object.fromEntries(tables.map(key=>[key,[]]))});
 let state = empty();
-let db, revision = null, ready = false, page = 'home', shownDay = today(), editing, timer;
+let db, revision = null, ready = false, page = 'home', shownDay = today(), editing, timer, selectedPlanStart = '', consultStart = '';
 const $ = id => document.getElementById(id);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const safeURL = value => {try {const url=new URL(value);return ['https:','http:'].includes(url.protocol)&&!url.username&&!url.password?url.href:''}catch{return ''}};
@@ -20,9 +20,10 @@ const rounded = value => Math.round(value*10)/10;
 const signed = value => (value>0?'+':'') + rounded(value).toFixed(1);
 const list = type => [...state.records[type]].sort((a,b)=>(b.date||'').localeCompare(a.date||'') || (b.time||'').localeCompare(a.time||''));
 const at = (type,date=today()) => list(type).filter(row=>row.date===date);
-const labels = {meal:'食事',exercise:'運動',body:'体重・サイズ',pressure:'血圧',condition:'体調',recipe:'食べたい料理',favorite:'お気に入り',settings:'目標と表示'};
+const labels = {meal:'食事',exercise:'運動',body:'体重・サイズ',pressure:'血圧',condition:'体調',recipe:'食べたい料理',favorite:'お気に入り',exerciseLink:'お気に入り運動',settings:'目標と表示'};
 const mealKinds = ['朝食','昼食','夕食','間食','飲み物'];
 const modes = ['元気','少し疲れている','体調が悪い'];
+const exerciseCategories = ['お腹全体','肩甲骨ほぐし','二の腕'];
 const openDB = () => new Promise((resolve,reject)=>{
   const request=indexedDB.open('wellness-journal',1);
   request.onupgradeneeded=()=>request.result.createObjectStore('journal');
@@ -101,7 +102,7 @@ const restWorkouts = [
 const modeToday = () => state.mode[today()] || (at('condition')[0]?.back==='強い' || at('condition')[0]?.fatigue==='強い' ? modes[2] : at('condition')[0]?.fatigue==='少し' ? modes[1] : modes[0]);
 function workout(date=today(),mode=modeToday(),offset=state.offset[date]||0) {
   const base=mode===modes[2]?restWorkouts:mode===modes[1]?lightWorkouts:workouts;
-  const planned=state.plan?.days.find(item=>item.date===date)?.exercise;
+  const planned=planForDate(date)?.days.find(item=>item.date===date)?.exercise;
   const sequence=planned && mode===modes[0] ? [[planned, '取り込んだ計画','その日の体調に合わせて短くして構いません。',''], ...base] : base;
   const start=sequence===base ? Math.floor(dayMs(date)/86400000) : 0;
   return sequence[(start+offset)%sequence.length];
@@ -145,7 +146,8 @@ function exercises() {
   + (completed.length?'<p>'+tag('運動・休養の記録 '+completed.length+'件')+'</p>':'')+'<h3>'+escape(name)+'</h3><p>'+escape(dose)+'</p>'+diagram(kind)+'<p>'+escape(how)+'</p>'
   +'<div class="actions">'+button('別の運動にする','another')+button(recordLabel,'done','',true)+button('ダンス担当を記録','edit','dance')+'</div>');
 }
-const currentPlan = () => state.plan?.days.find(item=>item.date===today());
+const planForDate = date => [...state.plans].reverse().find(plan=>plan.days.some(item=>item.date===date));
+const currentPlan = () => planForDate(today())?.days.find(item=>item.date===today());
 const mealPlan = item => '<ul>'+[['朝食','breakfast'],['昼食','lunch'],['夕食','dinner'],['間食','snack']].filter(([,key])=>item[key]).map(([title,key])=>'<li><b>'+title+'</b> '+escape(item[key])+'</li>').join('')+'</ul>';
 function planIntro() {
   const end=shift(state.started,6);
@@ -182,6 +184,7 @@ const schema = {
   body:[date,number('体重（kg）','weight',20,500,.1),number('ウエスト（cm）','waist',10,350,.1),number('左の二の腕（cm）','left',5,150,.1),number('右の二の腕（cm）','right',5,150,.1),note],
   pressure:[date,time,select('朝・夜','period',['朝','夜']),number('最高血圧（mmHg）','sys',1,350,1,true),number('最低血圧（mmHg）','dia',1,350,1,true),number('脈拍（回/分）','pulse',1,350),note],
   condition:[date,number('睡眠時間（時間）','sleep',0,24,.1),select('睡眠の質','sleepQuality',['よい','ふつう','悪い'],true),select('疲労感','fatigue',['なし','少し','強い'],true),select('気分','mood',['よい','ふつう','落ち込み気味','そわそわする'],true),select('食欲','appetite',['ある','ふつう','少ない'],true),select('空腹時の体調','hunger',['いつもどおり','少し不調','つらかった','空腹になる前に食べた'],true),select('背中の違和感','back',['なし','少し','強い'],true),select('便通','bowel',['あり','なし','気になる'],true),note],
+  exerciseLink:[select('運動の種類','kind',exerciseCategories),input('運動名・動画タイトル','name','text','required'),input('SNS・動画のURL','url','url','required'),number('時間（分、任意）','minutes',0,1440),note],
   recipe:[input('料理名','name','text','required'),input('投稿・レシピURL','url','url'),picture,input('材料','ingredients','textarea'),input('作り方','method','textarea'),note,input('作りたい日','date','date'),input('作った','made','checkbox')],
   settings:[input('目標日','deadline','date','required'),number('開始時の体重（kg）','baseline',20,500,.1),number('目標体重（kg）','target',20,500,.1),select('体重の表示','display',['表示','増減のみ','非表示']),input('食べ忘れの声かけを表示','hints','checkbox'),input('食の好み・避けたい食材','preferences','textarea')]
 };
@@ -198,7 +201,7 @@ function editor(type,id,seed) {
   const dance=type==='dance';
   if (dance) type='exercise';
   const existing=type==='settings'?state.settings:state.records[type].find(row=>row.id===id);
-  const row=existing||{date:type==='recipe'?'':today(),time:clock('time'),period:clock('time')<'15:00'?'朝':'夜',...seed,...(dance?{name:'ダンスレッスン担当',source:'dance'}:{})};
+  const row=existing||{date:['recipe','exerciseLink'].includes(type)?'':today(),time:clock('time'),period:clock('time')<'15:00'?'朝':'夜',...seed,...(dance?{name:'ダンスレッスン担当',source:'dance'}:{})};
   if (!id && type==='condition' && at('condition')[0]) return editor(type,at('condition')[0].id);
   editing={type,row,existing};
   $('fields').innerHTML='<h2>'+escape(type==='settings'?'目標と表示':(dance?'ダンス担当':labels[type])+'を記録')+'</h2>'
@@ -246,7 +249,7 @@ async function submit(event) {
 const photoHTML = row => photo(row.photo)?'<img src="'+row.photo+'" alt="記録の写真" loading="lazy">':'';
 const detail = (title,text) => text!=null&&text!==''?'<p><b>'+title+'</b> '+escape(text)+'</p>':'';
 function entry(type,row) {
-  const links=safeURL(row.url)?'<p><a href="'+escape(safeURL(row.url))+'" target="_blank" rel="noreferrer noopener">元の投稿・レシピを開く</a></p>':'';
+  const links=safeURL(row.url)?'<p><a href="'+escape(safeURL(row.url))+'" target="_blank" rel="noreferrer noopener">元の投稿を開く</a></p>':'';
   const body=type==='body' ? (state.settings.display==='表示'?detail('体重',row.weight==null?'':row.weight+' kg'):'')
     +detail('ウエスト',row.waist==null?'':row.waist+' cm')+detail('左腕',row.left==null?'':row.left+' cm')+detail('右腕',row.right==null?'':row.right+' cm'):'';
   const condition=type==='condition'?schema.condition.filter(f=>!['date','memo'].includes(f.key)).map(f=>detail(f.label,row[f.key])).join(''):'';
@@ -256,6 +259,7 @@ function entry(type,row) {
     +(type==='meal'||type==='favorite'?button('もう一度記録','reuse',type+':'+row.id):'')
     +(type==='meal'?button('お気に入りに追加','favorite',row.id):'')
     +(type==='recipe'?button(row.made?'未調理に戻す':'作った','made',row.id):'')
+    +(type==='exerciseLink'?button('実施した運動を記録','record-link',row.id):'')
     +button('削除','delete',type+':'+row.id)+'</div></article>';
 }
 const entries=(type)=>list(type).map(row=>entry(type,row)).join('')||blank('まだ記録がありません。');
@@ -315,27 +319,49 @@ function parsePlan(value) {
   for(const key of planExtras) result[key]=text(value[key]);
   return result;
 }
+// 金曜02:00（日本時間）締切、翌水曜の昼に配達。
+function coopSchedule(date=today(),time=clock('time')) {
+  const weekday=new Date(dayMs(date)).getUTCDay();
+  let until=(5-weekday+7)%7;
+  if(until===0&&time>='02:00') until=7;
+  const cutoff=shift(date,until);
+  const delivery=shift(cutoff,5);
+  return {cutoff,delivery,end:shift(delivery,6)};
+}
+function coopInfo() {
+  const {cutoff,delivery,end}=coopSchedule();
+  return '<p><b>生協の次回注文締切：</b>'+prettyDate(cutoff)+' 午前2:00</p><p><b>配達：</b>'+prettyDate(delivery)+' お昼</p><p class="muted">配達分を使う献立の目安：'+prettyDate(delivery)+'〜'+prettyDate(end)+'</p>';
+}
 function planPage() {
-  const plan=state.plan;
-  return box('献立の準備',planIntro()+'<div class="actions">'+button('チャッピーに相談する','page','consult',true)+button('食べたい料理を見る','page','recipes')+'</div>')
-    +(plan?box('7日間の献立',detail('買い物リスト',plan.shopping)+detail('食材の使い回し',plan.reuse)+detail('作り置き',plan.prep)
+  const ordered=[...state.plans].sort((a,b)=>a.days[0].date.localeCompare(b.days[0].date));
+  const plan=ordered.find(p=>p.days[0].date===selectedPlanStart)||planForDate(today())||ordered.find(p=>p.days[0].date>today())||ordered.at(-1);
+  if(plan) selectedPlanStart=plan.days[0].date;
+  const selector=ordered.length?'<label>表示する献立<select id="plan-week">'+ordered.map(p=>'<option value="'+p.days[0].date+'"'+(p===plan?' selected':'')+'>'+p.days[0].date+' 〜 '+p.days[6].date+(p.days.some(d=>d.date===today())?'（今日を含む）':'')+'</option>').join('')+'</select></label><div class="actions">'+button('今週の献立','plan-today')+'</div>':'';
+
+  return box('献立の準備',coopInfo()+planIntro()+'<div class="actions">'+button('チャッピーに相談する','page','consult',true)+button('食べたい料理を見る','page','recipes')+'</div>')
+    +(plan?box('保存した献立（'+ordered.length+'件）',selector+detail('買い物リスト',plan.shopping)+detail('食材の使い回し',plan.reuse)+detail('作り置き',plan.prep)
       +plan.days.map(item=>'<article class="entry"><h3>'+prettyDate(item.date)+'</h3>'+mealPlan(item)+detail('簡単レシピ',item.recipe)+detail('運動計画',item.exercise)+detail('節約',item.budget)+detail('忙しい日',item.quick)+detail('外食・コンビニ',item.outside)+'</article>').join('')):'')
-    +box('チャッピーの献立・運動計画を取り込む','<label>受け取ったJSON<textarea id="import-plan" placeholder="ここに貼り付け"></textarea></label>'+button('7日分を取り込む','import-plan'));
+    +box('チャッピーの献立・運動計画を取り込む','<p class="muted">別の日付の献立は追加保存します。同じ開始日の献立だけ、確認のうえ更新します。</p><label>受け取ったJSON<textarea id="import-plan" placeholder="ここに貼り付け"></textarea></label>'+button('7日分を取り込む','import-plan'));
 }
 function consultation() {
   const from=shift(today(),-6);
   const included=tables.filter(key=>key!=='favorite').filter(key=>$('share-'+key)?.checked);
-  const selected=Object.fromEntries(included.map(key=>[labels[key],list(key).filter(row=>key==='recipe'?!row.made:row.date>=from&&row.date<=today()).map(({photo,id,source,...row})=>row)]));
-  const weekday=new Date(dayMs(today())).getUTCDay();
-  const next=shift(today(),(8-weekday)%7||7);
+  const selected=Object.fromEntries(included.map(key=>[labels[key],list(key).filter(row=>key==='recipe'?!row.made:key==='exerciseLink'?true:row.date>=from&&row.date<=today()).map(({photo,id,source,...row})=>row)]));
+  const next=validDate($('consult-start')?.value)?$('consult-start').value:coopSchedule().delivery;
   const template={days:[{date:next,...Object.fromEntries(planFields.map(key=>[key,'記入']))}],shopping:'買い物リスト',reuse:'食材の使い回し',prep:'作り置き'};
   return '直近7日（'+from+'〜'+today()+'）のうち選んだ記録を参考に、'+next+'から連続する7日間の献立・運動計画を作ってください。食事抜きや極端な制限を避け、普段の好みと作りたい料理を活用。忙しい日、節約、外食・コンビニも提案。運動は5〜15分程度、狭い室内でもできるものを中心に、体調が悪い日は休養を優先。病気の診断はしないでください。\n'
+    +'生協は金曜午前2時締切、翌週水曜のお昼に配達。指定の献立開始日を守り、配達前の食材は在庫や買い足しで用意できる案にしてください。\n'
+    +'お気に入り運動が共有されていれば、お腹全体・肩甲骨ほぐし・二の腕を参考に、内容が確認できないSNS動画は推測せず、無理のない案にしてください。\n'
     +(state.settings.preferences?'食の好み：'+state.settings.preferences+'\n':'')
     +'次の形式で、days は連続した7日分、各項目は文字列にした純粋なJSONを返してください。recipe は簡単レシピ、budget は節約、quick は時短、outside は外食・コンビニ用です。\n'+JSON.stringify(template,null,2)
     +'\n\n選んだ記録（写真なし）\n'+JSON.stringify(selected,null,2);
 }
 function consultPage() {
-  return box('チャッピーに相談する','<p>相談に含める項目を選び、文章を確認してください。コピーしたあと、ご自身でChatGPTに貼り付けて送れます。</p>'
+  const {delivery}=coopSchedule();
+  if(!validDate(consultStart)) consultStart=delivery;
+  const weekday=new Date(dayMs(today())).getUTCDay();
+  const monday=shift(today(),(8-weekday)%7||7);
+  return box('チャッピーに相談する',coopInfo()+'<label>献立の開始日<input type="date" id="consult-start" value="'+consultStart+'"></label><div class="actions">'+button('次回生協配達日から','consult-date',delivery)+button('次の月曜日から','consult-date',monday)+'</div><p>相談に含める項目を選び、文章を確認してください。コピーしたあと、ご自身でChatGPTに貼り付けて送れます。</p>'
     +tables.filter(key=>key!=='favorite').map(key=>'<label><input id="share-'+key+'" type="checkbox" '+(['meal','exercise','recipe'].includes(key)?'checked':'')+'>'+labels[key]+'</label>').join('')
     +'<div class="actions">'+button('相談文を作る','draft')+button('相談文をコピー','copy','',true)+'</div><label>相談文を確認・編集<textarea id="draft" rows="10"></textarea></label><p><a href="https://chatgpt.com/" target="_blank" rel="noreferrer noopener">ChatGPTを開く</a></p>'+button('受け取った計画を取り込む','page','plan'));
 }
@@ -348,7 +374,7 @@ function dataPage() {
 const pages = {
   home:['今日',home],
   meal:['食事',()=>box('食事日記','<div class="actions">'+mealKinds.map(kind=>button(kind+'を記録','meal-kind',kind)).join('')+'</div>'+mealHint()+entries('meal'))+box('お気に入り',entries('favorite'))],
-  exercise:['運動',()=>exercises()+box('運動履歴',button('活動を記録','edit','exercise')+entries('exercise'))],
+  exercise:['運動',()=>exercises()+box('SNSのお気に入り運動','<p class="muted">Instagram・YouTubeなどのURLを保存して、元の動画を見返せます。二の腕やお腹の運動は筋肉を鍛える目的で、部分的な脂肪減少を保証するものではありません。体調が悪い日は休みましょう。</p><div class="actions">'+button('運動動画を登録','edit','exerciseLink',true)+'</div>'+exerciseCategories.map(kind=>'<h3>'+escape(kind)+'</h3>'+ (list('exerciseLink').filter(row=>row.kind===kind).map(row=>entry('exerciseLink',row)).join('')||blank('まだ登録がありません。'))).join(''))+box('運動履歴',button('活動を記録','edit','exercise')+entries('exercise'))],
   body:['体重・サイズ',bodyPage],
   pressure:['血圧',pressurePage],
   condition:['体調',()=>box('体調日記',button('今日の体調を記録','edit','condition',true)+entries('condition'))],
@@ -394,7 +420,7 @@ function migrateLegacy(raw) {
   return next;
 }
 function validateBackup(raw) {
-  if(raw?.schema!==1){
+  if(![1,2].includes(raw?.schema)){
     if(raw?.schema!==undefined) throw Error('このバージョンでは復元できない形式です。');
     raw=migrateLegacy(raw);
   }
@@ -404,10 +430,11 @@ function validateBackup(raw) {
   next.settings={deadline:raw.settings.deadline,display:raw.settings.display,hints:raw.settings.hints!==false,baseline:val(raw.settings.baseline),target:val(raw.settings.target),preferences:typeof raw.settings.preferences==='string'?raw.settings.preferences:''};
   for(const type of tables){
     const rows=raw.records?.[type];
+    if(type==='exerciseLink'&&rows===undefined&&raw.schema===1) continue;
     if(!Array.isArray(rows)) throw Error('バックアップに必要な記録がありません。');
     const seen=new Set();
     next.records[type]=rows.map(row=>{
-      if(!row||typeof row.id!=='string'||!row.id||seen.has(row.id)||(!['recipe','favorite'].includes(type)&&!validDate(row.date))||(row.date&&!validDate(row.date))) throw Error('バックアップに読み込めない記録があります。');
+      if(!row||typeof row.id!=='string'||!row.id||seen.has(row.id)||(!['recipe','favorite','exerciseLink'].includes(type)&&!validDate(row.date))||(row.date&&!validDate(row.date))) throw Error('バックアップに読み込めない記録があります。');
       seen.add(row.id);
       const result={id:row.id};
       const fields=type==='favorite'?schema.meal:schema[type];
@@ -425,7 +452,12 @@ function validateBackup(raw) {
   }
   for(const [key,value] of Object.entries(raw.offset||{})) if(validDate(key)&&Number.isSafeInteger(value)&&value>=0&&value<1000000) next.offset[key]=value;
   for(const [key,value] of Object.entries(raw.mode||{})) if(validDate(key)&&modes.includes(value)) next.mode[key]=value;
-  if(raw.plan) next.plan=parsePlan(raw.plan);
+  if(Array.isArray(raw.plans)) {
+    for(const item of raw.plans) {
+      const plan=parsePlan(item);
+      next.plans=next.plans.filter(p=>p.days[0].date!==plan.days[0].date).concat(plan);
+    }
+  } else if(raw.plan) next.plans=[parsePlan(raw.plan)];
   return next;
 }
 async function restore(file) {
@@ -433,13 +465,20 @@ async function restore(file) {
   if(file.size>150*1024*1024) throw Error('バックアップが大きすぎます（上限150MB）。');
   const next=validateBackup(JSON.parse(await file.text()));
   if(!confirm('現在のデータをこのバックアップで置き換えますか？')) return;
-  await save(next);render();message('バックアップを復元しました');
+  await save(next);selectedPlanStart='';render();message('バックアップを復元しました');
 }
 let busy=false;
 async function action(name,value) {
   const [type,id]=value.split(':');
-  if(name==='page'){page=value;render();window.scrollTo(0,0);return}
+  if(name==='page'){if(page==='home'&&value==='plan') selectedPlanStart=planForDate(today())?.days[0].date||'';page=value;render();window.scrollTo(0,0);return}
   if(name==='edit'){editor(type,id);return}
+  if(name==='plan-today'){selectedPlanStart=planForDate(today())?.days[0].date||'';render();return}
+  if(name==='consult-date'){consultStart=value;$('consult-start').value=value;$('draft').value='';return}
+  if(name==='record-link'){
+    const row=state.records.exerciseLink.find(item=>item.id===value);
+    if(row) editor('exercise',null,{name:row.name,minutes:row.minutes,memo:[row.kind,row.url,row.memo].filter(Boolean).join('\n'),source:'sns'});
+    return;
+  }
   if(name==='meal-kind'){editor('meal',null,{kind:value});return}
   if(name==='close'){if(!$('submit').disabled) $('editor').close();return}
   if(name==='draft'){$('draft').value=consultation();return}
@@ -483,13 +522,17 @@ async function action(name,value) {
     const text=$('import-plan').value.trim().replace(/^```(?:json)?\s*|\s*```$/gi,'');
     let parsed;
     try{parsed=JSON.parse(text)}catch{throw Error('献立のJSONを貼り付けてください。')}
-    next.plan=parsePlan(parsed);
-    if(state.plan&&!confirm('現在の献立を新しい7日分に置き換えますか？')) return;
+    const plan=parsePlan(parsed), start=plan.days[0].date;
+    const same=next.plans.some(p=>p.days[0].date===start);
+    if(same&&!confirm(start+'からの献立だけ更新しますか？ 他の週は残ります。')) return;
+    if(!same&&next.plans.some(p=>p.days.some(d=>plan.days.some(item=>item.date===d.date)))&&!confirm('日付が重なる献立があります。今日の画面には新しい献立を表示し、以前の週も一覧に残します。追加しますか？')) return;
+    next.plans=next.plans.filter(p=>p.days[0].date!==start).concat(plan);
+    selectedPlanStart=start;
   }
   await save(next);render();
   if(name==='done') message('今日の活動を追加しました');
   if(name==='favorite') message('お気に入りに追加しました');
-  if(name==='import-plan') message('7日間の献立・運動計画を取り込みました');
+  if(name==='import-plan') message('7日間の献立・運動計画を保存しました。他の週は残っています。');
 }
 async function run(callback) {
   if(busy||$('submit').disabled) return;
@@ -502,6 +545,8 @@ document.addEventListener('click',event=>{
 });
 document.addEventListener('change',event=>{
   const target=event.target;
+  if(target.id==='plan-week'){selectedPlanStart=target.value;render();return}
+  if(target.id==='consult-start'){consultStart=target.value;$('draft').value='';return}
   if(target.id==='mode') run(()=>action('mode',target.value));
   if(target.id==='restore') run(async()=>{try{await restore(target.files[0])}finally{target.value=''}});
   if(target.id.startsWith('share-')&&$('draft')) $('draft').value='';
@@ -522,3 +567,4 @@ setInterval(refresh,30000);
   render();
   if(isSecureContext&&'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>{});
 })();
+
